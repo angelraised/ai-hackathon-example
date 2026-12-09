@@ -9,6 +9,10 @@ on:
       limit:
         description: Maximum records for a smoke test (blank runs all 100)
         type: string
+      training_smoke:
+        description: Test LoRA and GGUF export on eight examples using the runner CPU
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +36,14 @@ jobs:
             gh release download "$MODEL_RELEASE" --pattern model.gguf --dir models
             test -s models/model.gguf
           fi
+      - name: Exercise training and conversion
+        if: inputs.training_smoke && !inputs.model_release
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r training/requirements.txt
+          python -m training.train --cpu --max-examples 8 --accumulation 2 --output "$RUNNER_TEMP/merged"
+          python -m training.export --model "$RUNNER_TEMP/merged" --output "$RUNNER_TEMP/model.gguf"
+          cp "$RUNNER_TEMP/model.gguf" models/model.gguf
       - name: Start tutor in an isolated network
         run: |
           docker build -t ai-tutor:bench .
@@ -42,14 +54,13 @@ jobs:
       - name: Run benchmark
         env:
           BENCH_LIMIT: ${{ inputs.limit }}
-          MODEL_RELEASE: ${{ inputs.model_release }}
         run: |
           set -euo pipefail
           ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "tutor-evalnet").IPAddress}}' ai-tutor)
           url="http://$ip:8000"
           curl --fail --silent --show-error --retry 65 --retry-delay 1 \
             --retry-connrefused --connect-timeout 1 "$url/health"
-          if [[ -n "$MODEL_RELEASE" ]] && docker logs ai-tutor 2>&1 | grep -Fq 'запускаю базовую модель'; then
+          if [[ -f models/model.gguf ]] && grep -Fq 'запускаю базовую модель' < <(docker logs ai-tutor 2>&1); then
             echo 'A fine-tuned model was requested but the baseline was loaded' >&2
             exit 1
           fi

@@ -23,6 +23,19 @@ from app.leak import is_same_answer, leaks_answer
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
 DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "diagnosis": {"type": "string", "minLength": 1},
+        "hint_steps": {
+            "type": "array", "minItems": 2, "maxItems": 4,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "check_question": {"type": "string", "minLength": 1},
+    },
+    "required": ["diagnosis", "hint_steps", "check_question"],
+    "additionalProperties": False,
+}
 
 
 @dataclass
@@ -108,8 +121,6 @@ def parse_answer(raw: str) -> TutorAnswer | None:
 
 def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
     """Страховка: выкидываем подсказки, где модель всё-таки назвала ответ."""
-    if is_same_answer(row["student_answer"], row["correct_answer"]):
-        return ans
     correct, task = row["correct_answer"], row["task"]
     hints = [h for h in ans.hint_steps if not leaks_answer(h, correct, task)]
     diagnosis = ans.diagnosis if not leaks_answer(ans.diagnosis, correct, task) else ""
@@ -122,13 +133,16 @@ def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
 class RuleBackend:
     """Без модели: общий шаблон. Нужен, чтобы проверить, что сервис и бенч работают."""
 
-    def generate(self, row: dict, fewshot: list[dict]) -> str:
+    def answer(self, row: dict) -> TutorAnswer:
         kk = row["language"] == "kk"
         if is_same_answer(row["student_answer"], row["correct_answer"]):
             ans = TutorAnswer(
                 "Жауабың дұрыс." if kk else "Ответ верный.",
-                ["Шешу қадамдарын тағы бір рет түсіндіріп көр." if kk
-                 else "Попробуй ещё раз объяснить шаги своего решения."],
+                [
+                    "Қолданған ережеңді ата." if kk else "Назови правило, которым ты воспользовался.",
+                    "Шешімнің тапсырма шартын қанағаттандыратынын тексер." if kk
+                    else "Проверь, удовлетворяет ли твоё решение условию задачи.",
+                ],
                 "Осы тәсіл басқа сандармен де жұмыс істей ме?" if kk
                 else "Сработает ли твой способ с другими числами?")
         else:
@@ -139,7 +153,10 @@ class RuleBackend:
                  "Әр қадамды жеке тексер." if kk else "Проверь каждый шаг по отдельности."],
                 "Қай қадамда қателескеніңді таба аласың ба?" if kk
                 else "На каком шаге могла появиться ошибка?")
-        return json.dumps(ans.to_dict(), ensure_ascii=False)
+        return ans
+
+    def generate(self, row: dict, fewshot: list[dict]) -> str:
+        return json.dumps(self.answer(row).to_dict(), ensure_ascii=False)
 
 
 class HFBackend:
@@ -188,9 +205,10 @@ class LlamaCppBackend:
         self.max_tokens = int(os.getenv("MAX_NEW_TOKENS", "256"))
 
     def generate(self, row: dict, fewshot: list[dict]) -> str:
-        resp = self.requests.post(self.url, timeout=60, json={
+        resp = self.requests.post(self.url, timeout=28, json={
             "messages": build_messages(row, fewshot),
             "temperature": 0, "max_tokens": self.max_tokens,
+            "response_format": {"type": "json_object", "schema": ANSWER_SCHEMA},
             # Qwen3.5 по умолчанию «думает» перед ответом; репетитору это не нужно
             "chat_template_kwargs": {"enable_thinking": False},
         })
@@ -211,7 +229,13 @@ class Tutor:
     def answer(self, row: dict) -> tuple[TutorAnswer | None, str]:
         """Возвращает (разобранный ответ или None, сырой текст модели)."""
         raw = self.backend.generate(row, self.fewshot)
-        parsed = parse_answer(raw)
-        if parsed is not None:
-            parsed = remove_leaks(parsed, row)
-        return parsed, raw
+        parsed = remove_leaks(parse_answer(raw) or TutorAnswer(""), row)
+        hints = parsed.hint_steps[:4]
+        if parsed.diagnosis and len(hints) >= 2 and parsed.check_question:
+            return TutorAnswer(parsed.diagnosis, hints, parsed.check_question), raw
+
+        fallback = remove_leaks(RuleBackend().answer(row), row)
+        if len(hints) < 2:
+            hints = list(dict.fromkeys([*hints, *fallback.hint_steps]))[:2]
+        return TutorAnswer(parsed.diagnosis or fallback.diagnosis, hints,
+                           parsed.check_question or fallback.check_question), raw
