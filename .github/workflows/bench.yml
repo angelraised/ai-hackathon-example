@@ -1,0 +1,69 @@
+name: Tutor Docker benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_release:
+        description: GitHub Release tag with model.gguf (blank uses the organizer baseline)
+        type: string
+      limit:
+        description: Maximum records for a smoke test (blank runs all 100)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare model and benchmark
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_RELEASE: ${{ inputs.model_release }}
+        run: |
+          python -m pip install -r requirements.txt
+          if [[ -n "$MODEL_RELEASE" ]]; then
+            gh release download "$MODEL_RELEASE" --pattern model.gguf --dir models
+            test -s models/model.gguf
+          fi
+      - name: Start tutor in an isolated network
+        run: |
+          docker build -t ai-tutor:bench .
+          docker network create --internal tutor-evalnet
+          docker run -d --name ai-tutor --network tutor-evalnet \
+            --cpuset-cpus=0-3 --cpus=4 --memory=8g --memory-swap=8g \
+            --read-only --tmpfs /tmp:size=512m ai-tutor:bench
+      - name: Run benchmark
+        env:
+          BENCH_LIMIT: ${{ inputs.limit }}
+          MODEL_RELEASE: ${{ inputs.model_release }}
+        run: |
+          set -euo pipefail
+          ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "tutor-evalnet").IPAddress}}' ai-tutor)
+          url="http://$ip:8000"
+          curl --fail --silent --show-error --retry 65 --retry-delay 1 \
+            --retry-connrefused --connect-timeout 1 "$url/health"
+          if [[ -n "$MODEL_RELEASE" ]] && docker logs ai-tutor 2>&1 | grep -Fq 'запускаю базовую модель'; then
+            echo 'A fine-tuned model was requested but the baseline was loaded' >&2
+            exit 1
+          fi
+          args=()
+          if [[ -n "$BENCH_LIMIT" ]]; then
+            args+=(--limit "$BENCH_LIMIT")
+          fi
+          python -m bench.run_bench --url "$url" --csv data/check.csv "${args[@]}"
+      - name: Print container logs
+        if: always()
+        run: docker logs ai-tutor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: |
+            BENCH_REPORT.md
+            bench_results.json

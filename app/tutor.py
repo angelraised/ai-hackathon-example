@@ -73,7 +73,7 @@ def user_message(row: dict) -> str:
 def reference_json(row: dict) -> str:
     return json.dumps({
         "diagnosis": row["ref_diagnosis"],
-        "hint_steps": [s.strip() for s in row["ref_hints"].split("|") if s.strip()],
+        "hint_steps": [s.strip() for s in row["ref_hints"].split(" | ") if s.strip()],
         "check_question": row["ref_check"],
     }, ensure_ascii=False)
 
