@@ -13,6 +13,10 @@ on:
         description: Test LoRA and GGUF export on eight examples using the runner CPU
         type: boolean
         default: false
+      cpu_training:
+        description: Train on all eligible examples on runner CPU for an interim model
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,13 +41,29 @@ jobs:
             test -s models/model.gguf
           fi
       - name: Exercise training and conversion
-        if: inputs.training_smoke && !inputs.model_release
+        if: (inputs.training_smoke || inputs.cpu_training) && !inputs.model_release
+        env:
+          CPU_TRAINING: ${{ inputs.cpu_training }}
         run: |
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r training/requirements.txt
-          python -m training.train --cpu --max-examples 8 --accumulation 2 --output "$RUNNER_TEMP/merged"
+          training_args=()
+          if [[ "$CPU_TRAINING" != true ]]; then
+            training_args+=(--max-examples 8 --accumulation 2)
+          fi
+          python -m training.train --cpu --output "$RUNNER_TEMP/merged" "${training_args[@]}"
           python -m training.export --model "$RUNNER_TEMP/merged" --output "$RUNNER_TEMP/model.gguf"
           cp "$RUNNER_TEMP/model.gguf" models/model.gguf
+      - name: Save interim CPU model
+        if: inputs.cpu_training && !inputs.model_release
+        uses: actions/upload-artifact@v4
+        with:
+          name: interim-cpu-model
+          compression-level: 0
+          retention-days: 3
+          path: |
+            ${{ runner.temp }}/model.gguf
+            ${{ runner.temp }}/training_manifest.json
       - name: Start tutor in an isolated network
         run: |
           docker build -t ai-tutor:bench .
