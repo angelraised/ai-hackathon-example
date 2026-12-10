@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.leak import is_same_answer, leaks_answer
+from app.leak import is_same_answer, leaks_answer, normalize
 from app.lessons import Guide, LessonIndex
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +26,7 @@ SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
 DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
 LANGUAGE_NAMES = {"ru": "русский (ru)", "kk": "қазақ тілі (kk)"}
 KAZAKH_LETTERS = frozenset("әғқңөұүһі")
+NUMBER_TOKEN = re.compile(r"(?<!\w)-?\d+(?:\.\d+)?(?!\w)")
 UNEXPECTED_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
 ANSWER_SCHEMA = {
     "type": "object",
@@ -338,6 +339,11 @@ class Tutor:
         if parsed is not None:
             answer = remove_leaks(parsed, row)
             if is_usable(answer, row["language"]):
-                return answer, raw
+                # The model has no checked source for figures on this path. Skip
+                # responses that introduce a value absent from the problem.
+                given = set(NUMBER_TOKEN.findall(normalize(row["task"])))
+                shown = set(NUMBER_TOKEN.findall(normalize(answer.text())))
+                if self.lessons is None or shown <= given:
+                    return answer, raw
 
         return fallback_answer(row), raw
