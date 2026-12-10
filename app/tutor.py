@@ -20,6 +20,7 @@ from pathlib import Path
 
 from app.leak import is_same_answer, leaks_answer, normalize
 from app.lessons import Guide, LessonIndex
+from app.plans import Plan, PlanLibrary
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
@@ -82,12 +83,14 @@ def load_fewshot(path: Path | None = None, k: int = 2) -> list[dict]:
 
 def user_message(row: dict) -> str:
     language = LANGUAGE_NAMES.get(row["language"], row["language"])
-    result = "верен" if is_same_answer(row["student_answer"], row["correct_answer"]) else "неверен"
-    return (
+    message = (
         f"Язык ответа: {language}\nПредмет: {row['subject']}\n"
-        f"Задача: {row['task']}\nПопытка ученика: {row['student_answer']}\n"
-        f"Результат проверки попытки: {result}. Не повторяй результат вычислений."
+        f"Задача: {row['task']}\nПопытка ученика: {row['student_answer'] or 'не указана'}"
     )
+    if row["correct_answer"]:
+        result = "верен" if is_same_answer(row["student_answer"], row["correct_answer"]) else "неверен"
+        message += f"\nРезультат проверки попытки: {result}."
+    return message + " Не повторяй результат вычислений."
 
 
 def reference_json(row: dict) -> str:
@@ -140,7 +143,7 @@ def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
 
 def guide_answer(guide: Guide, row: dict) -> TutorAnswer:
     diagnosis = guide.diagnosis
-    if is_same_answer(row["student_answer"], row["correct_answer"]):
+    if row["correct_answer"] and is_same_answer(row["student_answer"], row["correct_answer"]):
         confirmation = "Жауабың дұрыс." if row["language"] == "kk" else "Ответ верный."
         diagnosis = f"{confirmation} {diagnosis}"
     return TutorAnswer(diagnosis, list(guide.hints), guide.question)
@@ -297,11 +300,42 @@ class LlamaCppBackend:
         self.max_tokens = int(os.getenv("MAX_NEW_TOKENS", "256"))
 
     def generate(self, row: dict, fewshot: list[dict]) -> str:
+        return self.complete(build_messages(row, fewshot), ANSWER_SCHEMA)
+
+    def choose_plan(self, row: dict, plans: tuple[Plan, ...]) -> str:
+        options = {
+            f"plan{index}": {
+                "focus": plan.label,
+                "first_hint": plan.guide.hints[0],
+                "check_question": plan.guide.question,
+            }
+            for index, plan in enumerate(plans, start=1)
+        }
+        messages = [
+            {"role": "system", "content": (
+                "Choose one of the reviewed tutoring plans for the learner's current difficulty. "
+                "Prefer the plan that addresses the student attempt without assuming steps the student did not show. "
+                "Reply with the JSON plan key only. Never compute or give the answer."
+            )},
+            {"role": "user", "content": (
+                user_message(row) + "\n"
+                + json.dumps(options, ensure_ascii=False)
+            )},
+        ]
+        schema = {
+            "type": "object",
+            "properties": {"plan": {"type": "string", "enum": list(options)}},
+            "required": ["plan"],
+            "additionalProperties": False,
+        }
+        return self.complete(messages, schema, max_tokens=32)
+
+    def complete(self, messages: list[dict], schema: dict, max_tokens: int | None = None) -> str:
         try:
             resp = self.requests.post(self.url, timeout=28, json={
-                "messages": build_messages(row, fewshot),
-                "temperature": 0, "max_tokens": self.max_tokens,
-                "response_format": {"type": "json_object", "schema": ANSWER_SCHEMA},
+                "messages": messages,
+                "temperature": 0, "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+                "response_format": {"type": "json_object", "schema": schema},
                 "chat_template_kwargs": {"enable_thinking": False},
             })
             resp.raise_for_status()
@@ -322,6 +356,28 @@ class Tutor:
         self.lessons = None if name == "rule" else LessonIndex(
             ROOT / "data" / "train.csv", ROOT / "prompts" / "subject_guides.tsv"
         )
+        self.plans = PlanLibrary(ROOT / "prompts" / "grounded_plans.tsv") if name == "llamacpp" else None
+
+    def grounded_answer(self, row: dict) -> tuple[TutorAnswer, str] | None:
+        """Ask Qwen to select among applicable, verified hints."""
+        if self.plans is None:
+            return None
+
+        plans, answers = [], {}
+        for plan in self.plans.candidates(row):
+            answer = remove_leaks(guide_answer(plan.guide, row), row)
+            if is_usable(answer, row["language"]):
+                plans.append(plan)
+                answers[f"plan{len(plans)}"] = answer
+        if not plans:
+            return None
+
+        raw = self.backend.choose_plan(row, tuple(plans))
+        try:
+            answer = answers[json.loads(raw)["plan"]]
+        except (ValueError, KeyError, TypeError):
+            answer = answers["plan1"]
+        return answer, raw
 
     def answer(self, row: dict) -> tuple[TutorAnswer | None, str]:
         """Use a checked method for a close match and Qwen for other problems."""
@@ -333,6 +389,10 @@ class Tutor:
                 if is_usable(answer, row["language"]):
                     return answer, ""
             candidates = [example] if example is not None and self.fewshot_k > 0 else []
+
+        grounded = self.grounded_answer(row)
+        if grounded is not None:
+            return grounded
 
         raw = self.backend.generate(row, candidates)
         parsed = parse_answer(raw)
