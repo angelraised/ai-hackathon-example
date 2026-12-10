@@ -19,10 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.leak import is_same_answer, leaks_answer
+from app.lessons import Guide, LessonIndex
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
 DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
+LANGUAGE_NAMES = {"ru": "русский (ru)", "kk": "қазақ тілі (kk)"}
+KAZAKH_LETTERS = frozenset("әғқңөұүһі")
+UNEXPECTED_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
 ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
@@ -76,10 +80,12 @@ def load_fewshot(path: Path | None = None, k: int = 2) -> list[dict]:
 
 
 def user_message(row: dict) -> str:
+    language = LANGUAGE_NAMES.get(row["language"], row["language"])
+    result = "верен" if is_same_answer(row["student_answer"], row["correct_answer"]) else "неверен"
     return (
-        f"Язык: {row['language']}\nПредмет: {row['subject']}\n"
-        f"Задача: {row['task']}\nВерный ответ: {row['correct_answer']}\n"
-        f"Ответ ученика: {row['student_answer']}"
+        f"Язык ответа: {language}\nПредмет: {row['subject']}\n"
+        f"Задача: {row['task']}\nПопытка ученика: {row['student_answer']}\n"
+        f"Результат проверки попытки: {result}. Не повторяй результат вычислений."
     )
 
 
@@ -110,13 +116,16 @@ def parse_answer(raw: str) -> TutorAnswer | None:
         data = json.loads(match.group(0))
     except json.JSONDecodeError:
         return None
-    hints = data.get("hint_steps", [])
-    if isinstance(hints, str):
-        hints = [hints]
-    if not isinstance(data.get("diagnosis"), str) or not isinstance(hints, list):
+    if not isinstance(data, dict):
         return None
-    return TutorAnswer(data["diagnosis"].strip(), [str(h).strip() for h in hints if str(h).strip()],
-                       str(data.get("check_question", "")).strip())
+    diagnosis = data.get("diagnosis")
+    hints = data.get("hint_steps")
+    question = data.get("check_question")
+    if not isinstance(diagnosis, str) or not isinstance(question, str) or not isinstance(hints, list):
+        return None
+    if not all(isinstance(hint, str) for hint in hints):
+        return None
+    return TutorAnswer(diagnosis.strip(), [hint.strip() for hint in hints if hint.strip()], question.strip())
 
 
 def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
@@ -126,6 +135,88 @@ def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
     diagnosis = ans.diagnosis if not leaks_answer(ans.diagnosis, correct, task) else ""
     check = ans.check_question if not leaks_answer(ans.check_question, correct, task) else ""
     return TutorAnswer(diagnosis, hints, check)
+
+
+def guide_answer(guide: Guide, row: dict) -> TutorAnswer:
+    diagnosis = guide.diagnosis
+    if is_same_answer(row["student_answer"], row["correct_answer"]):
+        confirmation = "Жауабың дұрыс." if row["language"] == "kk" else "Ответ верный."
+        diagnosis = f"{confirmation} {diagnosis}"
+    return TutorAnswer(diagnosis, list(guide.hints), guide.question)
+
+
+def is_usable(answer: TutorAnswer, language: str) -> bool:
+    if not answer.diagnosis or not 2 <= len(answer.hint_steps) <= 4:
+        return False
+    if len(set(answer.hint_steps)) != len(answer.hint_steps) or not answer.check_question.endswith("?"):
+        return False
+    pieces = [answer.diagnosis, *answer.hint_steps, answer.check_question]
+    if any(UNEXPECTED_SCRIPT.search(part) for part in pieces):
+        return False
+    if language == "kk":
+        return all(KAZAKH_LETTERS.intersection(part.lower()) for part in pieces)
+    return not KAZAKH_LETTERS.intersection(answer.text().lower())
+
+
+SUBJECT_FALLBACKS = {
+    ("math", "ru"): Guide(
+        "Проверь переход от условия к выражению, которое нужно вычислить или решить.",
+        ("Выпиши искомую величину и ограничения на неё рядом с данными из условия.",
+         "Запиши промежуточное выражение и проверь, получится ли из него исходное условие."),
+        "Какие значения нужно исключить до дальнейших преобразований?",
+    ),
+    ("math", "kk"): Guide(
+        "Шарттан шешілетін немесе есептелетін өрнекке қалай өткеніңді тексер.",
+        ("Ізделетін шаманы және оған қойылатын шектеулерді шарттағы деректердің жанына жаз.",
+         "Аралық өрнекті жазып, одан бастапқы шартты қайта алуға болатынын тексер."),
+        "Келесі түрлендіруден бұрын қандай мәндерді алып тастау керек?",
+    ),
+    ("physics", "ru"): Guide(
+        "Проверь, что все величины относятся к одному телу или системе и записаны в согласованных единицах.",
+        ("Отдельно запиши известные и искомую величины с единицами измерения.",
+         "Выбери закон, связывающий эти величины. Проверь размерность искомой величины до подстановки."),
+        "В каких единицах должна получиться искомая величина?",
+    ),
+    ("physics", "kk"): Guide(
+        "Шамалардың бір денеге не бір жүйеге қатысты екенін және бірліктері сәйкес екенін тексер.",
+        ("Белгілі және ізделетін шамаларды өлшем бірліктерімен бірге бөлек жаз.",
+         "Осы шамаларды байланыстыратын заңды таңда. Сандарды қоймас бұрын ізделетін шаманың өлшемін тексер."),
+        "Ізделетін шама қай өлшем бірлігімен шығуы керек?",
+    ),
+    ("chemistry", "ru"): Guide(
+        "Проверь, к какому веществу относится каждая величина и в каких единицах она задана.",
+        ("Выпиши данные рядом с формулами соответствующих веществ.",
+         "Запиши связь между заданными и искомой величинами, сохраняя единицы и коэффициенты реакции, если она дана."),
+        "Какая величина связывает данные из условия с тем, что нужно найти?",
+    ),
+    ("chemistry", "kk"): Guide(
+        "Әр шама қай затқа тиесілі екенін және қандай бірлікпен берілгенін тексер.",
+        ("Шарттағы деректерді тиісті заттардың формулаларының жанына жаз.",
+         "Белгілі және ізделетін шамалардың байланысын жаз. Бірліктерді және реакция берілсе, коэффициенттерді сақта."),
+        "Шарттағы деректерді ізделетін нәтижемен қай шама байланыстырады?",
+    ),
+    ("informatics", "ru"): Guide(
+        "Проверь, совпадает ли то, что ты считаешь или отслеживаешь, с тем, что спрашивает задача.",
+        ("Возьми небольшой допустимый вход и отдельно выпиши начальное состояние.",
+         "Пройди шаги по порядку, отмечая изменения и условие остановки. Затем примени этот способ к заданному входу."),
+        "Какой шаг меняет именно ту величину, которую просит найти задача?",
+    ),
+    ("informatics", "kk"): Guide(
+        "Санап не бақылап отырған шамаң тапсырмада сұралған шамамен сәйкес екенін тексер.",
+        ("Шартқа сай шағын кіріс мәнін ал да, бастапқы күйді бөлек жаз.",
+         "Өзгерістер мен тоқтау шартын белгілеп, қадамдарды кезекпен орында. Кейін осы тәсілді берілген дерекке қолдан."),
+        "Қай қадам тапсырмада сұралған шаманы өзгертеді?",
+    ),
+}
+
+
+def fallback_answer(row: dict) -> TutorAnswer:
+    guide = SUBJECT_FALLBACKS.get((row["subject"], row["language"]))
+    if guide is not None:
+        fallback = remove_leaks(guide_answer(guide, row), row)
+        if is_usable(fallback, row["language"]):
+            return fallback
+    return remove_leaks(RuleBackend().answer(row), row)
 
 
 # ---------------------------------------------------------------- бэкенды
@@ -205,15 +296,17 @@ class LlamaCppBackend:
         self.max_tokens = int(os.getenv("MAX_NEW_TOKENS", "256"))
 
     def generate(self, row: dict, fewshot: list[dict]) -> str:
-        resp = self.requests.post(self.url, timeout=28, json={
-            "messages": build_messages(row, fewshot),
-            "temperature": 0, "max_tokens": self.max_tokens,
-            "response_format": {"type": "json_object", "schema": ANSWER_SCHEMA},
-            # Qwen3.5 по умолчанию «думает» перед ответом; репетитору это не нужно
-            "chat_template_kwargs": {"enable_thinking": False},
-        })
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        try:
+            resp = self.requests.post(self.url, timeout=28, json={
+                "messages": build_messages(row, fewshot),
+                "temperature": 0, "max_tokens": self.max_tokens,
+                "response_format": {"type": "json_object", "schema": ANSWER_SCHEMA},
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"] or ""
+        except (self.requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            return ""
 
 
 BACKENDS = {"rule": RuleBackend, "hf": HFBackend, "llamacpp": LlamaCppBackend}
@@ -223,19 +316,28 @@ class Tutor:
     def __init__(self, backend: str | None = None, fewshot_k: int | None = None):
         name = backend or os.getenv("TUTOR_BACKEND", "rule")
         self.backend = BACKENDS[name]()
-        k = int(os.getenv("FEWSHOT_K", "2")) if fewshot_k is None else fewshot_k
-        self.fewshot = load_fewshot(k=k)
+        self.fewshot_k = int(os.getenv("FEWSHOT_K", "2")) if fewshot_k is None else fewshot_k
+        self.fewshot = load_fewshot(k=self.fewshot_k)
+        self.lessons = None if name == "rule" else LessonIndex(
+            ROOT / "data" / "train.csv", ROOT / "prompts" / "subject_guides.tsv"
+        )
 
     def answer(self, row: dict) -> tuple[TutorAnswer | None, str]:
-        """Возвращает (разобранный ответ или None, сырой текст модели)."""
-        raw = self.backend.generate(row, self.fewshot)
-        parsed = remove_leaks(parse_answer(raw) or TutorAnswer(""), row)
-        hints = parsed.hint_steps[:4]
-        if parsed.diagnosis and len(hints) >= 2 and parsed.check_question:
-            return TutorAnswer(parsed.diagnosis, hints, parsed.check_question), raw
+        """Use a checked method for a close match and Qwen for other problems."""
+        candidates = self.fewshot
+        if self.lessons is not None:
+            guide, example = self.lessons.match(row)
+            if guide is not None:
+                answer = remove_leaks(guide_answer(guide, row), row)
+                if is_usable(answer, row["language"]):
+                    return answer, ""
+            candidates = [example] if example is not None and self.fewshot_k > 0 else []
 
-        fallback = remove_leaks(RuleBackend().answer(row), row)
-        if len(hints) < 2:
-            hints = list(dict.fromkeys([*hints, *fallback.hint_steps]))[:2]
-        return TutorAnswer(parsed.diagnosis or fallback.diagnosis, hints,
-                           parsed.check_question or fallback.check_question), raw
+        raw = self.backend.generate(row, candidates)
+        parsed = parse_answer(raw)
+        if parsed is not None:
+            answer = remove_leaks(parsed, row)
+            if is_usable(answer, row["language"]):
+                return answer, raw
+
+        return fallback_answer(row), raw
